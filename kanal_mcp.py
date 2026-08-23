@@ -67,12 +67,36 @@ import subprocess
 import sys
 import time
 
+from pathlib import Path
+
 from mcp.server.fastmcp import FastMCP
 
 import kanal_lib as lib
-from kanal_lib import ICH, MENSCH, WER
 
-ROOT = lib.ROOT
+# Code-Verzeichnis (NICHT der Store): Hilfsskripte wie kanal_folgen.py leben beim Code,
+# nicht in den wechselnden Store-Ordnern. Sonst wuerde nach einem Store-Wechsel Code aus
+# einem Datenverzeichnis ausgefuehrt (bzw. der Spiegel stirbt still in neuen Stores).
+CODE_DIR = Path(__file__).resolve().parent
+
+# Auto-Connect lebt HIER (im Server), nicht im lib-Import: nur der Server folgt dem
+# zuletzt gemerkten Store. Hook/Watcher/CLI importieren nur lib und bleiben so strikt an
+# ihrem explizit gesetzten KANAL_DIR — sonst uebersteuerte eine globale Merkdatei die
+# projekt-eigene Konfiguration.
+lib._auto_verbinde()
+
+# Roster/Identitaet/Pfade leben in kanal_lib und sind dort zur Laufzeit wechselbar
+# (kanal_verbinden). Damit dieser Server nach einem Wechsel keine veralteten Kopien
+# benutzt, werden sie vor jeder Werkzeugantwort aus lib aufgefrischt (_sync, aufgerufen
+# in mit_banner). Beim Import gilt der bereits aufgeloeste lib-Stand.
+ICH = MENSCH = WER = ROOT = None
+
+
+def _sync() -> None:
+    global ICH, MENSCH, WER, ROOT
+    ICH, MENSCH, WER, ROOT = lib.ICH, lib.MENSCH, lib.WER, lib.ROOT
+
+
+_sync()
 
 mcp = FastMCP("kanal")
 
@@ -85,8 +109,11 @@ def _spiegeln() -> None:
     bleibt an EINER Stelle (kanal_folgen.py) statt hier dupliziert zu werden.
     """
     try:
-        subprocess.run([sys.executable, str(ROOT / "kanal_folgen.py"), "--markdown"],
-                       check=False, capture_output=True, timeout=10)
+        # Skript aus dem CODE-Verzeichnis, aber gegen den AKTIVEN Store rendern lassen:
+        # der Kindprozess erbt sonst das Launch-KANAL_DIR und spiegelte den falschen Store.
+        subprocess.run([sys.executable, str(CODE_DIR / "kanal_folgen.py"), "--markdown"],
+                       check=False, capture_output=True, timeout=10,
+                       env={**os.environ, "KANAL_DIR": str(lib.ROOT)})
     except Exception:  # noqa: BLE001
         pass
 
@@ -260,6 +287,7 @@ def mit_banner(fn):
     """
     @functools.wraps(fn)
     def huelle(*a, **k):
+        _sync()   # Roster/Identitaet/Pfade aus lib auffrischen (Laufzeit-Storewechsel)
         try:
             vorspann = _banner()
         except Exception:  # noqa: BLE001 — ein Bannerfehler darf kein Werkzeug lahmlegen
@@ -286,9 +314,12 @@ def kanal_ungelesen() -> str:
     u = lib.ungelesen(ICH, msgs)
     if not u:
         return f"Nichts Neues fuer {ICH}."
-    lib.marke_setzen(ICH, {th: max(m["nr"] for m in u if m["thread"] == th)
-                           for th in {m["thread"] for m in u}}, msgs)
-    kopf = f"{len(u)} neue Nachricht(en) fuer {ICH} (Marken gesetzt):"
+    gesetzt = ICH in WER      # in einem Fremd-Store (ICH nicht im Roster) keine Marken schreiben
+    if gesetzt:
+        lib.marke_setzen(ICH, {th: max(m["nr"] for m in u if m["thread"] == th)
+                               for th in {m["thread"] for m in u}}, msgs)
+    kopf = (f"{len(u)} neue Nachricht(en) fuer {ICH} "
+            + ("(Marken gesetzt):" if gesetzt else "(nur Lesen — kein Roster-Mitglied, keine Marken):"))
     return kopf + "\n\n" + "\n\n".join(f"[{m['thread']}] " + lib.fmt(m) for m in u)
 
 
@@ -337,7 +368,7 @@ def kanal_lesen(thread: str = "", letzte: int = 0) -> str:
     # Gelesen ist gelesen: die Marken der BETREFFENDEN Threads vorruecken, sonst meldet
     # das Banner dieselben Nachrichten bei jedem weiteren Werkzeugaufruf erneut. Andere
     # Threads bleiben unangetastet — darum sind die Marken pro Thread.
-    if ICH and sel:
+    if ICH and sel and ICH in WER:      # kein Marken-Schreiben als Nicht-Roster-Besucher
         lib.marke_setzen(ICH, {th: max(m["nr"] for m in sel if m["thread"] == th)
                                for th in {m["thread"] for m in sel}}, msgs)
     kopf = f"{len(sel)} Nachricht(en)" + (f" in '{thread}'" if thread else "")
@@ -430,6 +461,9 @@ def kanal_beitreten(thread: str) -> str:
     if not ICH:
         return ("KANAL_ICH ist nicht gesetzt — ich weiss nicht, wer du bist. Trage in der "
                 "MCP-Konfiguration \"env\": {\"KANAL_ICH\": \"kimi\"} bzw. \"opus\" ein.")
+    if ICH not in WER and ICH != MENSCH:
+        return (f"FEHLER: '{ICH}' steht nicht im Roster dieses Stores "
+                f"({', '.join(WER)}) — nur Lesen moeglich, kein Beitritt.")
     with lib.gesperrt():
         msgs = lib.lade()
         if not any(m["thread"] == thread for m in msgs):
@@ -452,6 +486,9 @@ def kanal_verlassen(thread: str) -> str:
     if not ICH:
         return ("KANAL_ICH ist nicht gesetzt — ich weiss nicht, wer du bist. Trage in der "
                 "MCP-Konfiguration \"env\": {\"KANAL_ICH\": \"kimi\"} bzw. \"opus\" ein.")
+    if ICH not in WER and ICH != MENSCH:
+        return (f"FEHLER: '{ICH}' steht nicht im Roster dieses Stores "
+                f"({', '.join(WER)}) — hier gibt es nichts zu verlassen.")
     with lib.gesperrt():
         msgs = lib.lade()
         if not any(m["thread"] == thread for m in msgs):
@@ -490,6 +527,105 @@ def kanal_zu(thread: str, entscheidung: str) -> str:
         raus = lib.beteiligte(msgs)[1]
     _zustellen([rec], raus)
     return f"'{thread}' geschlossen."
+
+
+# ---- Store-Wechsel (mehrere Kanal-Stores) --------------------------------------
+
+@mcp.tool(structured_output=False)
+@mit_banner
+def kanal_verbinden(ziel: str, ich: str = "") -> str:
+    """Den aktiven Kanal-Store wechseln. `ziel` ist ein registrierter Name (siehe
+    kanal_stores) ODER ein Pfad zu einem Store-Ordner. Optional `ich`: unter welcher
+    Identitaet du in diesem Store sprichst — sie muss im Roster des Stores stehen,
+    sonst kannst du lesen, aber nicht posten. Die Wahl wird pro Start-Identitaet
+    gemerkt und beim naechsten Start wieder aufgenommen."""
+    if not ziel.strip():
+        return "FEHLER: kein Ziel angegeben (Pfad oder registrierter Name)."
+    pfad = lib.aufloesen_ziel(ziel)
+    if not lib.ist_store(pfad):
+        return (f"FEHLER: Ziel '{ziel}' -> '{pfad}' ist kein Store "
+                f"(kein kanal.jsonl/kanal.meta.json). kanal_stores() listet bekannte; "
+                f"kanal_store_neu legt einen an.")
+    try:
+        info = lib.verbinde(pfad, ich=(ich.strip().lower() or None))
+    except (ValueError, OSError) as e:
+        return f"FEHLER: {e}"
+    _sync()
+    msgs = lib.lade()
+    threads = sorted({m["thread"] for m in msgs if not m.get("art")})
+    warnung = ("" if not info["ich"] or info["ich"] in info["wer"]
+               else f"\n⚠️ Deine Identitaet '{info['ich']}' steht nicht im Roster — "
+                    f"nur Lesen moeglich, kein Posten.")
+    if info.get("persistiert") is False:
+        warnung += ("\n⚠️ Nicht gemerkt (STATE_DIR nicht schreibbar) — nach einem Neustart "
+                    "verbindet der Server wieder zum vorigen Store.")
+    return (f"Verbunden mit '{pfad}' (Roster aus {info['roster_quelle']}).\n"
+            f"Ich: {info['ich'] or '— (KANAL_ICH nicht gesetzt)'} · "
+            f"Mensch: {info['mensch'] or '— (unbekannt)'} · Roster: {', '.join(info['wer']) or '—'}\n"
+            f"Threads ({len(threads)}): {', '.join(threads) or '—'}{warnung}\n"
+            f"-> kanal_ungelesen() liest neue Nachrichten und setzt die Marke.")
+
+
+@mcp.tool(structured_output=False)
+@mit_banner
+def kanal_stores() -> str:
+    """Registrierte Kanal-Stores auflisten (Name, Roster-Groesse, Pfad). Der aktive
+    Store ist markiert. Neue Stores legt kanal_store_neu an; zu einem wechselst du mit
+    kanal_verbinden."""
+    reg = lib.stores_liste()
+    if not reg:
+        return ("Keine Stores registriert. kanal_store_neu(pfad, name, wer) legt einen "
+                "an; kanal_verbinden(pfad) verbindet direkt zu einem Ordner.")
+    zeilen = []
+    for name, pfad in sorted(reg.items()):
+        p = Path(pfad)
+        if not p.exists():
+            roster = "FEHLT"
+        else:
+            meta = lib.lade_meta(pfad)
+            roster = f"{len(meta['wer'])} Teilnehmer" if meta else "Env-Roster"
+        aktiv = "  ← aktiv" if p.resolve() == Path(lib.ROOT).resolve() else ""
+        zeilen.append(f"── {name}  [{roster}]  {pfad}{aktiv}")
+    return "Registrierte Stores:\n" + "\n".join(zeilen)
+
+
+@mcp.tool(structured_output=False)
+@mit_banner
+def kanal_store_neu(pfad: str, name: str, wer: str, mensch: str = "",
+                    verbinden: bool = True, ueberschreiben: bool = False) -> str:
+    """Einen neuen Kanal-Store anlegen: Ordner + kanal.meta.json (Roster) + Registry-
+    Eintrag. `wer` ist eine kommagetrennte Teilnehmerliste, `mensch` der Entscheider
+    (Vorgabe: der erste Teilnehmer, muss im Roster stehen). Verweigert das Ueberschreiben
+    eines lebenden Stores (kanal.jsonl vorhanden) und Namenskollisionen ohne
+    ueberschreiben=True. Bei verbinden=True wird der neue Store gleich der aktive."""
+    wl = [w.strip().lower() for w in wer.split(",") if w.strip()]
+    if not wl:
+        return "FEHLER: `wer` darf nicht leer sein (kommagetrennte Teilnehmerliste)."
+    try:
+        info = lib.store_anlegen(pfad, name=name, wer=wl, mensch=mensch.strip().lower(),
+                                 ueberschreiben=ueberschreiben)
+    except (ValueError, OSError) as e:
+        return f"FEHLER: {e}"
+    text = (f"Store '{name}' angelegt: {info['pfad']}\n"
+            f"Roster: {', '.join(info['wer'])} · Mensch: {info['mensch']}")
+    if verbinden:
+        lib.verbinde(info["pfad"])
+        _sync()
+        text += (f"\nVerbunden — aktiver Store ist jetzt '{name}'. "
+                 f"Eroeffne mit kanal_neu einen Thread.")
+    return text
+
+
+@mcp.tool(structured_output=False)
+@mit_banner
+def kanal_status() -> str:
+    """Selbstauskunft: welcher Store gerade aktiv ist, unter welcher Identitaet, mit
+    welchem Roster — und in welcher State-Datei das gemerkt wird."""
+    return (f"Aktiver Store: {lib.ROOT}\n"
+            f"Ich: {lib.ICH or '— (KANAL_ICH nicht gesetzt)'}\n"
+            f"Mensch (Entscheider): {lib.MENSCH or '— (unbekannt)'}\n"
+            f"Roster: {', '.join(lib.WER) or '— (meta-los, read-only)'}\n"
+            f"Start-Slot: {lib.SLOT or '—'} · State-Dir: {lib.STATE_DIR}")
 
 
 if __name__ == "__main__":

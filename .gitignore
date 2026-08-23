@@ -1,8 +1,12 @@
 # Laufzeitdaten des Kanals — gehoeren nie ins Repo
+# (falls das Code-Verzeichnis selbst als Default-Store dient: auch meta + atomare tmp)
 kanal.jsonl
+kanal.meta.json
 gelesen.json
 gelesen.tmp
 .kanal.lock
+.state.lock
+*.tmp
 KANAL.md
 KANAL.tmp
 .melde_zuletzt
