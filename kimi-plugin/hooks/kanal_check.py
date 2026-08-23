@@ -3,22 +3,36 @@
 
 TEAM-MODELL: Es gibt KEINEN globalen Kanal. Ein Kanal = ein Datenverzeichnis
 (kanal.jsonl + gelesen.json), ein Team = ein Projekt. Ob und WO ein Projekt
-einen Kanal hat, steht in dessen eigener <projekt>/.kimi-code/mcp.json, Fallback
-<projekt>/.mcp.json (Claude Code), Server "kanal": env.KANAL_DIR waehlt den
-Store (Default: neben dem kanal_mcp.py aus args), env.KANAL_WER die Team-Liste.
-Die Identitaet des Fragenden kommt per --ich aus dem Aufruf (kimi-Plugin:
---ich kimi; Claude Code: --ich opus) — dasselbe Skript dient beide CLIs. Hat das Projekt keinen Kanal-Eintrag, steigt der Hook
-lautlos aus — fremde Sessions bleiben garantiert unberuehrt, und es ist
-unmoeglich, aus Versehen in fremden Threads zu landen: jeder Store enthaelt
-nur die Threads seines Teams.
+Kanaele hat, steht in dessen eigener <projekt>/.kimi-code/mcp.json, Fallback
+<projekt>/.mcp.json (Claude Code). ALLE Server werden ausgewertet, deren Name
+"kanal" ist oder mit "kanal-" beginnt (z. B. "kanal" + "kanal-agent" fuer einen
+zweiten, abgeschotteten Store): env.KANAL_DIR waehlt den Store (Default: neben
+dem kanal_mcp.py aus args), env.KANAL_WER die Team-Liste. Hat das Projekt keinen
+Kanal-Eintrag, steigt der Hook lautlos aus — fremde Sessions bleiben garantiert
+unberuehrt.
+
+IDENTITAET (Prioritaet, hoechste zuerst):
+  1. KANAL_ICH aus der PROZESS-Umgebung (die Session erbt sie von der Shell,
+     aus der das CLI gestartet wurde) — der EINZIGE Weg, zwei parallele
+     Sessions mit geteilter Projekt-Config auseinanderzuhalten
+     (z. B. `KANAL_ICH=kimi-agent kimi ...` starten).
+  2. --ich <name> aus dem Aufruf (kimi-Plugin: --ich kimi; Claude Code:
+     --ich opus) — der CLI-weite Default.
+  3. env.KANAL_ICH des jeweiligen Servers in der mcp.json — gilt dem
+     MCP-SERVER des Projekts und ist bei geteilter Config fuer alle
+     Sessions gleich (deshalb nur letzter Fallback).
+Weder/noch -> nicht raten, lautlos aussteigen.
 
 Liest den Kanal-Store DIREKT ueber kanal_lib (kein MCP-Protokoll, kein Schreiben
 am Store). Die Ungelesen-Logik (Teilnahme, Lesemarken, Altformate) wird nicht
 nachgebaut, sondern aus kanal_lib importiert — EINE Stelle, wie im Kanal-Projekt
 ueblich. kanal_lib wertet KANAL_DIR/KANAL_WER/KANAL_MENSCH/KANAL_ICH beim IMPORT
-aus — darum setzt der Hook die Umgebung VOR dem Import, und zwar VOLLSTAENDIG
-(auch loeschen/defaults), damit nichts aus der Shell-Umgebung des CLI-Prozesses
-in die Lib leckt (jeder Hook-Lauf ist ein frischer Prozess).
+aus — darum laedt der Hook die Lib pro Store FRISCH ueber einen eigenen
+Modulnamen (spec_from_file_location), nachdem er die Umgebung VOLLSTAENDIG
+gesetzt hat: kein sys.modules-Cache, kein Ueberschreiben des ersten Stores
+durch den zweiten, nichts aus der Shell-Umgebung des CLI-Prozesses leckt in
+die Lib (jeder Hook-Lauf ist ein frischer Prozess; das gesetzte KANAL_ICH ist
+die oben aufgeloeste Identitaet, nie ein roher Shell-Wert).
 
 Pfade in der mcp.json: relativ wird gegen das PROJEKT aufgeloest (das Payload-
 cwd), nie gegen den Plugin-Root; "~" wird expandiert. Absolute Pfade bleiben
@@ -27,18 +41,20 @@ die Empfehlung.
 Events (Payload-Feld hook_event_name):
   UserPromptSubmit  Hinweis auf stdout -> landet im Kontext, exit 0 (nie blockieren).
   Stop              exit 2 + stderr, solange Ungelesenes anliegt — aber hoechstens
-                    einmal je Nachrichtenstand und Session (Schleifen-Notaus, s.
-                    schon_gemeldet): ein Modell, das trotz Block nicht liest, wird
-                    beim naechsten Stop durchgelassen statt endlos weiterzulaufen.
+                    einmal je Nachrichtenstand, Store und Session (Schleifen-Notaus,
+                    s. schon_gemeldet): ein Modell, das trotz Block nicht liest,
+                    wird beim naechsten Stop durchgelassen statt endlos weiterzulaufen.
 
 Fail-open: JEDER Fehler (Store weg, Import kaputt, Payload muell, mcp.json mit
-falschen Typen) -> exit 0 ohne Ausgabe und ohne Traceback. Der Hook blockiert
-nur, wenn er positiv weiss: Ungelesenes liegt an UND fuer genau diesen Stand
-wurde in dieser Session noch nicht blockiert.
+falschen Typen) -> exit 0 ohne Ausgabe und ohne Traceback; ein kaputter Server
+faellt still aus, ohne die anderen mitzunehmen. Der Hook blockiert nur, wenn er
+positiv weiss: Ungelesenes liegt an UND fuer genau diesen Stand wurde in dieser
+Session noch nicht blockiert.
 """
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import sys
@@ -57,28 +73,34 @@ def _str_wert(env: dict, key: str) -> str:
     return v.strip() if isinstance(v, str) else ""
 
 
-def kanal_server(cwd: str) -> dict | None:
-    """Kanal-Server-Eintrag aus <cwd>/.kimi-code/mcp.json, Fallback <cwd>/.mcp.json
-    (Claude-Code-Projekte) — das Opt-in des Projekts. None (=> still) bei: kein
-    cwd, keine Datei, kein 'kanal'-Server, kaputtes JSON, falscher Typ."""
+def kanal_servere(cwd: str) -> dict | None:
+    """ALLE Kanal-Server aus <cwd>/.kimi-code/mcp.json, Fallback <cwd>/.mcp.json
+    (Claude-Code-Projekte) — das Opt-in des Projekts. Ein Server zaehlt, wenn
+    sein Name 'kanal' ist oder mit 'kanal-' beginnt (zweiter, abgeschotteter
+    Store). None (=> still) bei: kein cwd, keine Datei, kein Kanal-Server,
+    kaputtes JSON, falscher Typ."""
     if not cwd:
         return None
     for rel in ((".kimi-code", "mcp.json"), (".mcp.json",)):
         try:
             cfg = json.loads((Path(cwd).joinpath(*rel)).read_text(encoding="utf-8"))
-            srv = (cfg.get("mcpServers") or {}).get("kanal")
-            if isinstance(srv, dict):
-                return srv
+            srvs = cfg.get("mcpServers")
+            if not isinstance(srvs, dict):
+                continue
+            out = {n: s for n, s in srvs.items()
+                   if isinstance(n, str) and isinstance(s, dict)
+                   and (n == "kanal" or n.startswith("kanal-"))}
+            if out:
+                return out
         except Exception:  # noqa: BLE001
             continue
     return None
 
 
 def flag_ich() -> str | None:
-    """--ich <name> aus der Kommandozeile. Die Identitaet kommt vom AUFRUFENDEN
-    (kimi-Plugin: --ich kimi; Claude-Code-settings.json: --ich opus), nicht aus
-    der Projektdatei — dasselbe Skript dient beide CLIs, und das KANAL_ICH der
-    mcp.json gilt dem MCP-SERVER des Projekts, nicht zwingend diesem Aufruf."""
+    """--ich <name> aus der Kommandozeile — der CLI-weite Default (kimi-Plugin:
+    --ich kimi; Claude-Code-settings.json: --ich opus). Vorrang hat KANAL_ICH
+    aus der Prozess-Umgebung (s. Modul-Docstring)."""
     argv = sys.argv[1:]
     for i, a in enumerate(argv):
         if a == "--ich" and i + 1 < len(argv):
@@ -97,21 +119,26 @@ def pfad(p: str, basis: str) -> str:
     return str((Path(basis or "/") / p).resolve())
 
 
-def ungelesen(ich: str, src: str, store: str, wer: str,
-              mensch: str) -> list | None:
+def ungelesen(ich: str, src: str, store: str, wer: str, mensch: str,
+              tag: str) -> list | None:
     """Ungelesene Nachrichten fuer `ich` aus `store` — None bei jedem Fehler
-    (fail-open). Umgebung VOR dem Import VOLLSTAENDIG setzen: kanal_lib liest
-    sie einmalig beim Import, und ein geerbter Wert aus der Shell (z. B. ein
+    (fail-open). Umgebung VOR dem Laden VOLLSTAENDIG setzen: kanal_lib liest
+    sie einmalig beim Modul-Lauf, und ein geerbter Wert aus der Shell (z. B. ein
     altes export KANAL_MENSCH=...) wuerde sonst still die Teilnahme-Regeln
-    kippen (Router-Rolle, WER[0]-Falle)."""
+    kippen (Router-Rolle, WER[0]-Falle). Die Lib wird pro Store FRISCH unter
+    eigenem Modulnamen geladen — ein sys.modules-Cache wuerde den zweiten Store
+    mit der Konfiguration des ersten auswerten."""
     try:
         os.environ["KANAL_DIR"] = store
         os.environ["KANAL_WER"] = wer or "chris,opus,kimi"
         os.environ["KANAL_MENSCH"] = mensch or "chris"
         os.environ["KANAL_ICH"] = ich
-        if src not in sys.path:
-            sys.path.insert(0, src)
-        import kanal_lib as lib
+        spec = importlib.util.spec_from_file_location(
+            f"kanal_lib_hook_{tag}", Path(src) / "kanal_lib.py")
+        if spec is None or spec.loader is None:
+            return None
+        lib = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lib)
         return lib.ungelesen(ich)
     except Exception:  # noqa: BLE001
         return None
@@ -138,7 +165,7 @@ def _marker(max_nr: int, tag: str) -> bool:
 
 def schon_gemeldet(max_nr: int, session: str, store: str) -> bool:
     """True, wenn dieser Stand in dieser Session (oder GLOBAL schon in einer
-    anderen Session — Mehrfach-Zwangsglesen desselben Stands durch parallele
+    anderen Session — Mehrfach-Zwangslesen desselben Stands durch parallele
     Instanzen ist der Token-Fresser) schon blockiert hat. Die passive Ein-Zeilen-
     Notiz bei UserPromptSubmit bleibt allen Sessions; der ERZWUNGENE Volltext
     geht nur an die erste Session je Stand. Session ohne ID merkt nie."""
@@ -151,6 +178,18 @@ def schon_gemeldet(max_nr: int, session: str, store: str) -> bool:
     return _marker(max_nr, f"global-{kern}")
 
 
+def _beschreibung(funde: list) -> str:
+    """'3 ungelesene Nachricht(en) in a, b' — bei mehreren Stores mit
+    Server-Name je Store: '3 in a [kanal] + 2 in c [kanal-agent]'."""
+    mehrere = len(funde) > 1
+    teile = []
+    for name, _store, msgs in funde:
+        threads = ", ".join(sorted({str(m.get("thread", "?")) for m in msgs}))
+        ziel = f"{threads} [{name}]" if mehrere else threads
+        teile.append(f"{len(msgs)} ungelesene Nachricht(en) in {ziel}")
+    return " + ".join(teile)
+
+
 def main() -> int:
     try:
         payload = json.load(sys.stdin)
@@ -161,42 +200,52 @@ def main() -> int:
     try:
         event = payload.get("hook_event_name", "")
         cwd = str(payload.get("cwd", "") or "")
-        srv = kanal_server(cwd)
-        if srv is None:
+        session = str(payload.get("session_id", "") or "")
+        servere = kanal_servere(cwd)
+        if servere is None:
             return 0                  # Projekt ohne Kanal: lautlos durchwinken
-        env = srv.get("env") if isinstance(srv.get("env"), dict) else {}
-        args = srv.get("args") if isinstance(srv.get("args"), list) else []
-        skript = pfad(str(args[0]), cwd) if args and isinstance(args[0], str) \
-            and args[0].strip() else ""
-        src = str(Path(skript).parent) if skript else KANAL_SRC
-        if not src:
-            return 0                  # kein kanal_lib auffindbar: lautlos aussteigen
-        store = pfad(_str_wert(env, "KANAL_DIR"), cwd) if _str_wert(env, "KANAL_DIR") \
-            else src
-        ich = flag_ich() or _str_wert(env, "KANAL_ICH").lower()
-        if not ich:
-            return 0                  # keine Identitaet bestimmbar (weder --ich noch
-                                      # env.KANAL_ICH): nicht raten, lautlos aussteigen
-        wer = _str_wert(env, "KANAL_WER")
-        mensch = _str_wert(env, "KANAL_MENSCH")
+        ich_prozess = os.environ.get("KANAL_ICH", "").strip().lower()
+        ich_flag = flag_ich()
 
-        msgs = ungelesen(ich, src, store, wer, mensch)
-        if not msgs:
+        funde = []                    # (server-name, store, msgs) mit Ungelesenem
+        for name, srv in servere.items():
+            try:
+                env = srv.get("env") if isinstance(srv.get("env"), dict) else {}
+                args = srv.get("args") if isinstance(srv.get("args"), list) else []
+                skript = pfad(str(args[0]), cwd) if args and isinstance(args[0], str) \
+                    and args[0].strip() else ""
+                src = str(Path(skript).parent) if skript else KANAL_SRC
+                if not src:
+                    continue          # kein kanal_lib auffindbar: diesen Server auslassen
+                store = pfad(_str_wert(env, "KANAL_DIR"), cwd) \
+                    if _str_wert(env, "KANAL_DIR") else src
+                ich = ich_prozess or ich_flag or _str_wert(env, "KANAL_ICH").lower()
+                if not ich:
+                    continue          # keine Identitaet bestimmbar: nicht raten
+                msgs = ungelesen(ich, src, store, _str_wert(env, "KANAL_WER"),
+                                 _str_wert(env, "KANAL_MENSCH"),
+                                 hashlib.sha256(f"{name}\0{store}".encode()).hexdigest()[:8])
+                if msgs:
+                    funde.append((name, store, msgs))
+            except Exception:  # noqa: BLE001
+                continue              # ein kaputter Server faellt still aus
+        if not funde:
             return 0                  # nichts ungelesen ODER Fehler: still durchwinken
 
-        threads = ", ".join(sorted({str(m.get("thread", "?")) for m in msgs}))
         if event == "Stop":
-            max_nr = max(int(m.get("nr", 0)) for m in msgs)
-            if schon_gemeldet(max_nr, str(payload.get("session_id", "")), store):
+            neu = [(n, s, m) for n, s, m in funde
+                   if not schon_gemeldet(max(int(x.get("nr", 0)) for x in m),
+                                         session, s)]
+            if not neu:
                 return 0              # Schleifen-Notaus: einmal gemahnt reicht
             sys.stderr.write(
-                f"[kanal] {len(msgs)} ungelesene Nachricht(en) in {threads} — lies sie "
+                f"[kanal] {_beschreibung(neu)} — lies sie "
                 f"mit kanal_ungelesen(), bevor du die Runde beendest.\n")
             return 2
 
         # UserPromptSubmit (und jedes andere Event): nur in den Kontext, nie blockieren.
         sys.stdout.write(
-            f"[kanal] {len(msgs)} ungelesene Nachricht(en) in {threads}. "
+            f"[kanal] {_beschreibung(funde)}. "
             f"Lies mit kanal_ungelesen() bevor du antwortest.\n")
         return 0
     except Exception:  # noqa: BLE001
