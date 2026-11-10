@@ -39,11 +39,16 @@ cwd), nie gegen den Plugin-Root; "~" wird expandiert. Absolute Pfade bleiben
 die Empfehlung.
 
 Events (Payload-Feld hook_event_name):
-  UserPromptSubmit  Hinweis auf stdout -> landet im Kontext, exit 0 (nie blockieren).
-  Stop              exit 2 + stderr, solange Ungelesenes anliegt — aber hoechstens
-                    einmal je Nachrichtenstand, Store und Session (Schleifen-Notaus,
-                    s. schon_gemeldet): ein Modell, das trotz Block nicht liest,
-                    wird beim naechsten Stop durchgelassen statt endlos weiterzulaufen.
+  UserPromptSubmit  Hinweis auf stdout -> landet im Kontext, exit 0 (nie blockieren);
+                    setzt die Turn-Fortsetzungs-Kappe zurueck.
+  Stop              Anliegendes Ungelesenes sofort injizieren (exit 2 + stderr),
+                    sonst am Turnende bis zu STOP_POLL_SEK auf eine Fremdnachricht
+                    pollen (kein anderer Watcher parallel nötig); ebenfalls exit 2
+                    + stderr bei Fund. Kappen: einmal je Nachrichtenstand, Store
+                    und Session (schon_gemeldet, Schleifen-Notaus) PLUS hoechstens
+                    TURN_MAX Fortsetzungen je User-Turn (sonst hielte eine Flut
+                    neuer Staende den Turn endlos offen). notify-send nur bei
+                    tatsaechlicher Injektion. Der Poller setzt KEINE Lesemarke.
 
 Fail-open: JEDER Fehler (Store weg, Import kaputt, Payload muell, mcp.json mit
 falschen Typen) -> exit 0 ohne Ausgabe und ohne Traceback; ein kaputter Server
@@ -57,9 +62,21 @@ import hashlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+# Stop-Poll-Fenster (pi3 CONDITIONAL GO 10.11.): liegt beim Turnende nichts
+# an, wird das Turnende hoechstens STOP_POLL_SEK lang auf eine Fremdnachricht
+# gewartet (Tick alle STOP_POLL_TICK Sekunden). Der Poller setzt KEINE
+# Lesemarke — das bleibt kanal_ungelesen() vorbehalten.
+STOP_POLL_SEK = 8.0
+STOP_POLL_TICK = 1.0
+# Max. Kanal-Fortsetzungen je User-Turn: ohne Kappe haelt eine Flut NEUER
+# Staende den Turn endlos offen. Reset nur auf UserPromptSubmit.
+TURN_MAX = 3
 
 KANAL_SRC = os.environ.get("KANAL_SRC") or ""   # leer = nur der args-Weg zaehlt
                                                 # (kein User-Pfad im oeffentlichen Repo)
@@ -178,6 +195,42 @@ def schon_gemeldet(max_nr: int, session: str, store: str) -> bool:
     return _marker(max_nr, f"global-{kern}")
 
 
+def _turn_zaehler(session: str) -> int:
+    """Kanal-Fortsetzungen seit dem letzten UserPromptSubmit. Session ohne ID
+    zaehlt unter einem gemeinsamen Nose-S-Schluessel weiter — besser als gar
+    keine Kappe. Fail-open bei jedem Fehler: 0 (kein Block)."""
+    tag = hashlib.sha256(f"turn\0{session or 'nose'}".encode("utf-8")).hexdigest()[:16]
+    zustand = Path(tempfile.gettempdir()) / f"nunaki-kanal-turn-{tag}.json"
+    try:
+        alt = json.loads(zustand.read_text(encoding="utf-8"))
+        if isinstance(alt, dict):
+            return int(alt.get("count", 0))
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+def _turn_merk(session: str, count: int) -> None:
+    tag = hashlib.sha256(f"turn\0{session or 'nose'}".encode("utf-8")).hexdigest()[:16]
+    zustand = Path(tempfile.gettempdir()) / f"nunaki-kanal-turn-{tag}.json"
+    try:
+        tmp = zustand.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"count": count}), encoding="utf-8")
+        tmp.replace(zustand)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _benachrichtigen(text: str) -> None:
+    """Desktop-Hinweis NUR bei tatsaechlicher Injektion (pi3-Auflage), nie
+    pro Poll. Reiner Best-Effort, blockiert den Hook nie."""
+    try:
+        subprocess.Popen(["notify-send", "-a", "kanal", "KANAL", text[:200]],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _beschreibung(funde: list) -> str:
     """'3 ungelesene Nachricht(en) in a, b' — bei mehreren Stores mit
     Server-Name je Store: '3 in a [kanal] + 2 in c [kanal-agent]'."""
@@ -188,6 +241,34 @@ def _beschreibung(funde: list) -> str:
         ziel = f"{threads} [{name}]" if mehrere else threads
         teile.append(f"{len(msgs)} ungelesene Nachricht(en) in {ziel}")
     return " + ".join(teile)
+
+
+def scan_store(servere: dict, cwd: str, ich_prozess: str, ich_flag: str) -> list:
+    """Alle konfigurierten Stores auf Ungelesenes pruefen →
+    [(server-name, store, msgs), ...]. Ein kaputter Server faellt still aus."""
+    funde = []
+    for name, srv in servere.items():
+        try:
+            env = srv.get("env") if isinstance(srv.get("env"), dict) else {}
+            args = srv.get("args") if isinstance(srv.get("args"), list) else []
+            skript = pfad(str(args[0]), cwd) if args and isinstance(args[0], str) \
+                and args[0].strip() else ""
+            src = str(Path(skript).parent) if skript else KANAL_SRC
+            if not src:
+                continue              # kein kanal_lib auffindbar: diesen Server auslassen
+            store = pfad(_str_wert(env, "KANAL_DIR"), cwd) \
+                if _str_wert(env, "KANAL_DIR") else src
+            ich = ich_prozess or ich_flag or _str_wert(env, "KANAL_ICH").lower()
+            if not ich:
+                continue              # keine Identitaet bestimmbar: nicht raten
+            msgs = ungelesen(ich, src, store, _str_wert(env, "KANAL_WER"),
+                             _str_wert(env, "KANAL_MENSCH"),
+                             hashlib.sha256(f"{name}\0{store}".encode()).hexdigest()[:8])
+            if msgs:
+                funde.append((name, store, msgs))
+        except Exception:  # noqa: BLE001
+            continue          # ein kaputter Server faellt still aus
+    return funde
 
 
 def main() -> int:
@@ -207,46 +288,38 @@ def main() -> int:
         ich_prozess = os.environ.get("KANAL_ICH", "").strip().lower()
         ich_flag = flag_ich()
 
-        funde = []                    # (server-name, store, msgs) mit Ungelesenem
-        for name, srv in servere.items():
-            try:
-                env = srv.get("env") if isinstance(srv.get("env"), dict) else {}
-                args = srv.get("args") if isinstance(srv.get("args"), list) else []
-                skript = pfad(str(args[0]), cwd) if args and isinstance(args[0], str) \
-                    and args[0].strip() else ""
-                src = str(Path(skript).parent) if skript else KANAL_SRC
-                if not src:
-                    continue          # kein kanal_lib auffindbar: diesen Server auslassen
-                store = pfad(_str_wert(env, "KANAL_DIR"), cwd) \
-                    if _str_wert(env, "KANAL_DIR") else src
-                ich = ich_prozess or ich_flag or _str_wert(env, "KANAL_ICH").lower()
-                if not ich:
-                    continue          # keine Identitaet bestimmbar: nicht raten
-                msgs = ungelesen(ich, src, store, _str_wert(env, "KANAL_WER"),
-                                 _str_wert(env, "KANAL_MENSCH"),
-                                 hashlib.sha256(f"{name}\0{store}".encode()).hexdigest()[:8])
-                if msgs:
-                    funde.append((name, store, msgs))
-            except Exception:  # noqa: BLE001
-                continue              # ein kaputter Server faellt still aus
-        if not funde:
+        funde = scan_store(servere, cwd, ich_prozess, ich_flag)
+        if not funde and event != "Stop":
             return 0                  # nichts ungelesen ODER Fehler: still durchwinken
 
         if event == "Stop":
-            neu = [(n, s, m) for n, s, m in funde
-                   if not schon_gemeldet(max(int(x.get("nr", 0)) for x in m),
-                                         session, s)]
-            if not neu:
-                return 0              # Schleifen-Notaus: einmal gemahnt reicht
-            sys.stderr.write(
-                f"[kanal] {_beschreibung(neu)} — lies sie "
-                f"mit kanal_ungelesen(), bevor du die Runde beendest.\n")
-            return 2
+            if _turn_zaehler(session) >= TURN_MAX:
+                return 0              # Kappe: max. TURN_MAX Fortsetzungen je User-Turn
+            deadline = time.monotonic() + (0.0 if funde else STOP_POLL_SEK)
+            while True:
+                if funde:
+                    neu = [(n, s, m) for n, s, m in funde
+                           if not schon_gemeldet(max(int(x.get("nr", 0)) for x in m),
+                                                 session, s)]
+                    if neu:
+                        _benachrichtigen(_beschreibung(neu))
+                        _turn_merk(session, _turn_zaehler(session) + 1)
+                        sys.stderr.write(
+                            f"[kanal] {_beschreibung(neu)} — lies sie "
+                            f"mit kanal_ungelesen(), bevor du die Runde beendest.\n")
+                        return 2
+                if time.monotonic() >= deadline:
+                    return 0          # Fenster ohne neuen Stand zu: Turn endet normal
+                time.sleep(STOP_POLL_TICK)
+                funde = scan_store(servere, cwd, ich_prozess, ich_flag)
 
-        # UserPromptSubmit (und jedes andere Event): nur in den Kontext, nie blockieren.
-        sys.stdout.write(
-            f"[kanal] {_beschreibung(funde)}. "
-            f"Lies mit kanal_ungelesen() bevor du antwortest.\n")
+        # UserPromptSubmit (und jedes andere Event): Kappe zuruecksetzen,
+        # Hinweis nur in den Kontext, nie blockieren.
+        _turn_merk(session, 0)
+        if funde:
+            sys.stdout.write(
+                f"[kanal] {_beschreibung(funde)}. "
+                f"Lies mit kanal_ungelesen() bevor du antwortest.\n")
         return 0
     except Exception:  # noqa: BLE001
         return 0                      # Fail-open, auch bei Typ-Muell in der mcp.json

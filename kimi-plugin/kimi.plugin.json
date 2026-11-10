@@ -13,7 +13,17 @@
     {
       "event": "Stop",
       "command": "python3 ./hooks/kanal_check.py --ich kimi",
-      "timeout": 10
+      "timeout": 20
+    },
+    {
+      "event": "UserPromptSubmit",
+      "command": "bash ./hooks/kimi_lease.sh",
+      "timeout": 5
+    },
+    {
+      "event": "Stop",
+      "command": "bash ./hooks/kimi_lease.sh",
+      "timeout": 5
     }
   ],
   "skills": "./skills/",
