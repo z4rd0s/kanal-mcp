@@ -90,6 +90,16 @@ def _slot_key() -> str | None:
     return f"{SLOT}@{HOME}" if SLOT else None
 
 
+def _ist_unter_identitaet(ich) -> bool:
+    """Lane-Unteridentitaet des Start-Slots (z. B. Slot 'dsh' -> 'dsh-lane-offensive').
+    Solche Identitaeten werden NIE im geteilten Slot gemerkt oder beim Auto-Connect
+    uebernommen: mehrere Sessions teilen sich den Slot, sonst wacht jede neue Session
+    mit der Identitaet der zuletzt wechselnden Lane auf (09.12.2026). Lane-Identitaeten
+    kommen ausschliesslich ueber KANAL_ICH beim Start (Overlay je Session)."""
+    i = (ich or "").strip().lower()
+    return bool(SLOT and i and i != SLOT and i.startswith(SLOT + "-"))
+
+
 def _lese_json(pfad: Path):
     try:
         return json.loads(pfad.read_text(encoding="utf-8"))
@@ -230,7 +240,7 @@ def verbinde(pfad, ich: str | None = None, merken: bool = True) -> dict:
     WER, MENSCH = ziel_wer, ziel_mensch
     if i is not None:                      # ich="" (or None) laesst die Identitaet unveraendert
         ICH = i
-    persistiert = _aktiv_merken(ICH, p) if merken else None
+    persistiert = _aktiv_merken(ICH, p) if (merken and not _ist_unter_identitaet(ICH)) else None
     return {"pfad": str(p), "ich": ICH, "wer": list(WER), "mensch": MENSCH,
             "roster_quelle": "meta" if meta else ("env" if str(p) == HOME else "leer"),
             "persistiert": persistiert}
@@ -281,7 +291,8 @@ def _auto_verbinde() -> None:
     pfad = eintrag.get("pfad")
     if pfad and ist_store(pfad):       # nicht bloss exists(): ein entkernter Ordner/eine Datei
         try:                           # darf nicht still adoptiert werden (ist_store-Guard)
-            verbinde(pfad, ich=eintrag.get("ich"), merken=False)
+            gemerkt = eintrag.get("ich")
+            verbinde(pfad, ich=None if _ist_unter_identitaet(gemerkt) else gemerkt, merken=False)
         except ValueError:
             pass       # gemerkte Identitaet passt nicht mehr zum Roster -> Env-Stand behalten
 
