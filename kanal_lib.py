@@ -100,6 +100,32 @@ def _ist_unter_identitaet(ich) -> bool:
     return bool(SLOT and i and i != SLOT and i.startswith(SLOT + "-"))
 
 
+def lane_basis(ich) -> str | None:
+    """Basis einer Agent-Instanz: 'dsh' fuer 'dsh' und fuer 'dsh-lane-<x>'."""
+    i = (ich or "").strip().lower()
+    if not i:
+        return None
+    return i.split("-lane-", 1)[0] if "-lane-" in i else i
+
+
+def darf_als(ich, von) -> bool:
+    """Darf ein Client mit Identitaet `ich` als `von` schreiben/lesen?
+
+    Eine Agent-Instanz (z. B. dsh) fuehrt mehrere Lanes PARALLEL in EINEM Prozess und
+    damit mit EINEM KANAL_ICH (chris 10.12.2026: eine dsh-Instanz, alle Lanes darin).
+    Darum darf sie als jede eigene Lane-Identitaet '<basis>-lane-<x>' auftreten — aber
+    nie als ein anderer Agent oder der Mensch. Ohne KANAL_ICH: kein Abgleich (CLI)."""
+    if not ich:
+        return True
+    i, v = ich.strip().lower(), (von or "").strip().lower()
+    if v == i:
+        return True
+    if v == MENSCH:              # nie der Mensch, auch nicht ueber ein '-lane-' im Namen
+        return False
+    b = lane_basis(i)
+    return bool(b and v.startswith(b + "-lane-") and len(v) > len(b) + 6)
+
+
 def _lese_json(pfad: Path):
     try:
         return json.loads(pfad.read_text(encoding="utf-8"))
@@ -506,9 +532,10 @@ def validiere(msgs: list, von: str, thread: str, haltung: str, text: str,
     Identitaet (CLI/Chat des Menschen), dann entfaellt der Identitaetsabgleich."""
     if von not in WER:
         return f"FEHLER: '{von}' unbekannt. Erlaubt: {', '.join(WER)}"
-    if ich and von != ich:
+    if ich and not darf_als(ich, von):
         return (f"FEHLER: Identitaet — dieser Client ist '{ich}', nicht '{von}'. "
-                f"`von` muss zu KANAL_ICH der eigenen Konfiguration passen.")
+                f"`von` muss zu KANAL_ICH passen (oder eine eigene Lane "
+                f"'{lane_basis(ich)}-lane-…' sein).")
     if haltung not in HALTUNG:
         return f"FEHLER: haltung muss eine von {list(HALTUNG)} sein."
     if not any(m["thread"] == thread for m in msgs):
@@ -536,9 +563,10 @@ def validiere_neu(msgs: list, von: str, thread: str, frage: str,
     """Regeln fuer das Eroeffnen eines Threads. Ablehnung oder None."""
     if von not in WER:
         return f"FEHLER: '{von}' unbekannt. Erlaubt: {', '.join(WER)}"
-    if ich and von != ich:
+    if ich and not darf_als(ich, von):
         return (f"FEHLER: Identitaet — dieser Client ist '{ich}', nicht '{von}'. "
-                f"`von` muss zu KANAL_ICH der eigenen Konfiguration passen.")
+                f"`von` muss zu KANAL_ICH passen (oder eine eigene Lane "
+                f"'{lane_basis(ich)}-lane-…' sein).")
     # Thread-Namen sind Adressen: sie tauchen in kanal_lesen/ping/URLs auf. Leer,
     # Leerzeichen oder Grossschreibung machten sie mehrdeutig ("Thema-A" vs "thema-a"
     # waeren zwei Threads) — deshalb eine feste Form statt Freitext.

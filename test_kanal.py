@@ -233,4 +233,64 @@ check("parallele Marken-Updates verlieren nichts",
       not fehler and mk["opus"]["thema-x"] == 20 and mk["kimi"]["thema-y"] == 20,
       str(mk))
 
+# ---- Lane-Identitaeten einer Instanz (chris 10.12.2026: eine dsh-Instanz, alle Lanes) ----
+os.environ["KANAL_WER"] = "chris,opus,kimi,dsh,dsh-lane-a,dsh-lane-b"
+opus = als("opus")
+opus["kanal_neu"]("opus", "lane-a-thema", "Stand Lane A?", teilnehmer="opus,dsh-lane-a")
+opus["kanal_neu"]("opus", "lane-b-thema", "Stand Lane B?", teilnehmer="opus,dsh-lane-b")
+inst = als("dsh-lane-a")                     # Overlay-Identitaet einer Lane, Prozess fuehrt aber mehrere
+r = inst["kanal_sagen"]("dsh-lane-b", "lane-b-thema", "befund", "Lane B Stand 3 von 4")
+check("Instanz darf als eigene Schwester-Lane schreiben", "abgelegt" in r, r)
+r = inst["kanal_sagen"]("opus", "lane-b-thema", "befund", "Wert 1 als opus")
+check("Instanz darf NICHT als anderer Agent schreiben", "Identitaet" in r, r)
+r = inst["kanal_sagen"]("chris", "lane-b-thema", "befund", "Wert 1 als chris")
+check("Instanz darf NICHT als Mensch schreiben", "Identitaet" in r, r)
+basis = als("dsh")
+r = basis["kanal_sagen"]("dsh-lane-a", "lane-a-thema", "befund", "Lane A Stand 2 von 4")
+check("Basis-Identitaet darf als eigene Lane schreiben", "abgelegt" in r, r)
+r = basis["kanal_sagen"]("dshx-lane-a", "lane-a-thema", "befund", "Wert 2")
+check("Praefix-Trick (dshx-) abgelehnt", "unbekannt" in r or "Identitaet" in r, r)
+check("darf_als: fremde Basis-Lane abgelehnt", not kanal_lib.darf_als("dsh", "kimi-lane-a"))
+check("darf_als: leere Lane abgelehnt", not kanal_lib.darf_als("dsh", "dsh-lane-"))
+opus = als("opus")
+opus["kanal_sagen"]("opus", "lane-a-thema", "frage", "@dsh-lane-a weiter?")
+opus["kanal_sagen"]("opus", "lane-b-thema", "frage", "@dsh-lane-b weiter?")
+basis = als("dsh")
+r = basis["kanal_ungelesen"](als="dsh-lane-a")
+koerper = r.split("neue Nachricht(en) fuer dsh-lane-a", 1)[-1]   # ohne Banner
+check("ungelesen als Lane A liefert nur Lane-A-Thread",
+      "lane-a-thema" in koerper and "lane-b-thema" not in koerper, r)
+r = basis["kanal_ungelesen"](als="dsh-lane-b")
+check("Lane B hat eigene Lesemarke (nicht von A verbraucht)", "lane-b-thema" in r, r)
+r = basis["kanal_ungelesen"](als="dsh-lane-a")
+check("Lane-A-Marke gesetzt", "Nichts Neues fuer dsh-lane-a" in r, r)
+r = basis["kanal_ungelesen"](als="opus")
+check("ungelesen als fremder Agent abgelehnt", "Identitaet" in r, r)
+r = basis["kanal_beitreten"]("lane-b-thema", als="dsh-lane-a")
+check("beitreten als eigene Lane", "dsh-lane-a ist 'lane-b-thema' beigetreten" in r, r)
+r = basis["kanal_lesen"]("lane-a-thema", als="kimi")
+check("lesen als fremder Agent abgelehnt", "Identitaet" in r, r)
+
+r = basis["kanal_neu"]("dsh-lane-b", "lane-b-neu", "Neue Frage von Lane B?")
+check("kanal_neu als eigene Lane", "eröffnet" in r, r)
+r = basis["kanal_verlassen"]("lane-b-thema", als="dsh-lane-a")
+check("verlassen als eigene Lane", "dsh-lane-a hat 'lane-b-thema' verlassen" in r, r)
+opus = als("opus")
+opus["kanal_sagen"]("opus", "lane-a-thema", "frage", "@dsh-lane-a noch da?")
+basis = als("dsh")
+r = basis["kanal_offen"]()
+check("Banner meldet Ungelesenes der eigenen Lane", "fuer dsh-lane-a" in r and 'als=\"dsh-lane-a\"' in r, r[:300])
+r = basis["kanal_lesen"]("lane-a-thema", als="dsh-lane-a")
+r = basis["kanal_ungelesen"](als="dsh-lane-a")
+koerper = r.split("fuer dsh-lane-a (", 1)[-1] if "fuer dsh-lane-a (" in r else r
+check("lesen(als=Lane) rueckt die Lane-Marke vor", "[lane-a-thema]" not in koerper, r)
+os.environ["KANAL_WER"] = "chris,opus,kimi,dsh,dsh-lane-a,dsh-lane-b,chris-lane-x"
+os.environ["KANAL_MENSCH"] = "chris-lane-x"
+importlib.reload(kanal_lib)
+check("darf_als: nie der Mensch, auch mit -lane- im Namen", not kanal_lib.darf_als("chris", "chris-lane-x"))
+os.environ.pop("KANAL_MENSCH", None)
+anonym = als(None)
+r = anonym["kanal_ungelesen"](als="dsh-lane-a")
+check("als ohne KANAL_ICH abgelehnt", "nicht gesetzt" in r, r)
+
 print(f"\n{_ok} Tests bestanden")

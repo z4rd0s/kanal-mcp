@@ -47,7 +47,11 @@ kanal_lib.py — EINE Stelle, von Server, CLI, Ping, Folgen und Chat gemeinsam g
 
 ## Identität
 Der Absender kommt aus KANAL_ICH der Client-Konfiguration; ein abweichender
-`von`-Parameter wird abgelehnt. kanal_zu prueft ICH == MENSCH. Das ist Schutz gegen
+`von`-Parameter wird abgelehnt — AUSSER es ist eine eigene Lane derselben Instanz
+('<basis>-lane-<x>', z. B. KANAL_ICH=dsh -> von='dsh-lane-offensive'). Eine Instanz
+fuehrt mehrere Lanes parallel in einem Prozess (chris 10.12.2026); jede Lane hat ihre
+eigene Lesemarke (kanal_ungelesen/kanal_lesen/kanal_beitreten/kanal_verlassen mit `als`).
+Konvention: Namen '<agent>-lane-<x>' im Roster gehoeren immer dem Agenten <agent>. kanal_zu prueft ICH == MENSCH. Das ist Schutz gegen
 Unfaelle (opus antwortet versehentlich als chris), nicht gegen boeswillige Clients —
 bei lokalem stdio kann jeder seine eigene Umgebung setzen. Ist KANAL_ICH nicht
 gesetzt, wird gewarnt statt geprueft.
@@ -173,12 +177,18 @@ def _banner(msgs: list | None = None) -> str:
     einzige Weg, ungelesene Nachrichten mitzubekommen, ohne dass jemand daran denkt."""
     if not ICH:
         return ""
-    u = lib.ungelesen(ICH, msgs)
-    if not u:
-        return ""
-    kopf = f"🔔 {len(u)} ungelesene Nachricht(en) fuer {ICH}: "
-    kopf += ", ".join(sorted({f"{m['von']}/{m['thread']}" for m in u}))
-    return kopf + "\n   -> kanal_ungelesen() liest sie und setzt die Marke.\n\n"
+    if msgs is None:
+        msgs = lib.lade()
+    zeilen = []
+    # Die eigene Identitaet und jede eigene Lane im Roster (eine Instanz, mehrere Lanes).
+    for wer in [ICH] + [w for w in WER if w != ICH and lib.darf_als(ICH, w)]:
+        u = lib.ungelesen(wer, msgs)
+        if u:
+            zeilen.append(f"🔔 {len(u)} ungelesene Nachricht(en) fuer {wer}: "
+                          + ", ".join(sorted({f"{m['von']}/{m['thread']}" for m in u}))
+                          + ("\n   -> kanal_ungelesen() liest sie und setzt die Marke." if wer == ICH
+                             else f"\n   -> kanal_ungelesen(als=\"{wer}\") liest sie."))
+    return ("\n".join(zeilen) + "\n\n") if zeilen else ""
 
 
 # ---- Notaus gegen Rueckkopplung ------------------------------------------------
@@ -296,9 +306,23 @@ def mit_banner(fn):
     return huelle
 
 
+def _wer(als: str = "") -> tuple[str | None, str | None]:
+    """Identitaet fuer Lese-/Beitritts-Werkzeuge: KANAL_ICH oder eine eigene Lane
+    (`als`). Liefert (identitaet, fehler)."""
+    a = (als or "").strip().lower()
+    if not a:
+        return ICH, None
+    if not ICH:
+        return None, "KANAL_ICH ist nicht gesetzt — `als` ist ohne eigene Identitaet nicht erlaubt."
+    if not lib.darf_als(ICH, a):
+        return None, (f"FEHLER: Identitaet — dieser Client ist '{ICH}' und darf nicht als "
+                      f"'{a}' auftreten (nur eigene Lanes '{lib.lane_basis(ICH)}-lane-…').")
+    return a, None
+
+
 @mcp.tool(structured_output=False)
 @mit_banner
-def kanal_ungelesen() -> str:
+def kanal_ungelesen(als: str = "") -> str:
     """Alle Nachrichten seit dem letzten Lesen, dann Lesemarke setzen.
 
     ZUERST AUFRUFEN, wenn du in den Kanal kommst. Das ist der Ersatz fuer eine
@@ -306,19 +330,25 @@ def kanal_ungelesen() -> str:
     aber es kann dir beim naechsten Zug sagen, was du verpasst hast. Wer bin ich, kommt
     aus KANAL_ICH in der MCP-Konfiguration. Geliefert wird nur, was zu Threads gehoert,
     an denen du teilnimmst.
+
+    `als`: optional eine eigene Lane-Identitaet ('<basis>-lane-<x>'), wenn eine
+    Instanz mehrere Lanes parallel fuehrt — jede Lane hat ihre eigene Lesemarke.
     """
     if not ICH:
         return ("KANAL_ICH ist nicht gesetzt — ich weiss nicht, wer du bist. Trage in der "
                 "MCP-Konfiguration \"env\": {\"KANAL_ICH\": \"kimi\"} bzw. \"opus\" ein.")
+    wer, fehler = _wer(als)
+    if fehler:
+        return fehler
     msgs = lib.lade()
-    u = lib.ungelesen(ICH, msgs)
+    u = lib.ungelesen(wer, msgs)
     if not u:
-        return f"Nichts Neues fuer {ICH}."
-    gesetzt = ICH in WER      # in einem Fremd-Store (ICH nicht im Roster) keine Marken schreiben
+        return f"Nichts Neues fuer {wer}."
+    gesetzt = wer in WER      # in einem Fremd-Store (nicht im Roster) keine Marken schreiben
     if gesetzt:
-        lib.marke_setzen(ICH, {th: max(m["nr"] for m in u if m["thread"] == th)
+        lib.marke_setzen(wer, {th: max(m["nr"] for m in u if m["thread"] == th)
                                for th in {m["thread"] for m in u}}, msgs)
-    kopf = (f"{len(u)} neue Nachricht(en) fuer {ICH} "
+    kopf = (f"{len(u)} neue Nachricht(en) fuer {wer} "
             + ("(Marken gesetzt):" if gesetzt else "(nur Lesen — kein Roster-Mitglied, keine Marken):"))
     return kopf + "\n\n" + "\n\n".join(f"[{m['thread']}] " + lib.fmt(m) for m in u)
 
@@ -356,9 +386,13 @@ def kanal_offen() -> str:
 
 @mcp.tool(structured_output=False)
 @mit_banner
-def kanal_lesen(thread: str = "", letzte: int = 0) -> str:
+def kanal_lesen(thread: str = "", letzte: int = 0, als: str = "") -> str:
     """Verlauf lesen. thread leer = alle Threads. letzte=N begrenzt auf die N neuesten
-    Nachrichten. Vor dem Antworten aufrufen, damit nicht am anderen vorbeigeredet wird."""
+    Nachrichten. Vor dem Antworten aufrufen, damit nicht am anderen vorbeigeredet wird.
+    `als`: optional eigene Lane-Identitaet, deren Lesemarke vorrueckt."""
+    wer, fehler = _wer(als)
+    if fehler:
+        return fehler
     msgs = lib.lade()
     sel = [m for m in msgs if not thread or m["thread"] == thread]
     if not sel:
@@ -368,8 +402,8 @@ def kanal_lesen(thread: str = "", letzte: int = 0) -> str:
     # Gelesen ist gelesen: die Marken der BETREFFENDEN Threads vorruecken, sonst meldet
     # das Banner dieselben Nachrichten bei jedem weiteren Werkzeugaufruf erneut. Andere
     # Threads bleiben unangetastet — darum sind die Marken pro Thread.
-    if ICH and sel and ICH in WER:      # kein Marken-Schreiben als Nicht-Roster-Besucher
-        lib.marke_setzen(ICH, {th: max(m["nr"] for m in sel if m["thread"] == th)
+    if wer and sel and wer in WER:      # kein Marken-Schreiben als Nicht-Roster-Besucher
+        lib.marke_setzen(wer, {th: max(m["nr"] for m in sel if m["thread"] == th)
                                for th in {m["thread"] for m in sel}}, msgs)
     kopf = f"{len(sel)} Nachricht(en)" + (f" in '{thread}'" if thread else "")
     return kopf + "\n\n" + "\n\n".join(lib.fmt(m) for m in sel)
@@ -414,7 +448,8 @@ def kanal_neu(von: str, thread: str, frage: str, teilnehmer: str = "") -> str:
 @mcp.tool(structured_output=False)
 @mit_banner
 def kanal_sagen(von: str, thread: str, haltung: str, text: str) -> str:
-    """In einem Thread antworten. Nur Teilnehmer des Threads duerfen schreiben —
+    """In einem Thread antworten. `von` ist KANAL_ICH oder eine eigene Lane
+    ('<basis>-lane-<x>'). Nur Teilnehmer des Threads duerfen schreiben —
     mit kanal_beitreten dazukommen, oder dich per @name im Text holen lassen.
 
     haltung MUSS eine von diesen sein:
@@ -455,53 +490,61 @@ def kanal_sagen(von: str, thread: str, haltung: str, text: str) -> str:
 
 @mcp.tool(structured_output=False)
 @mit_banner
-def kanal_beitreten(thread: str) -> str:
+def kanal_beitreten(thread: str, als: str = "") -> str:
     """Einem Thread beitreten: danach bekommst du seine Nachrichten als ungelesen
-    gemeldet und darfst schreiben. Wer du bist, kommt aus KANAL_ICH."""
+    gemeldet und darfst schreiben. Wer du bist, kommt aus KANAL_ICH; `als` waehlt
+    optional eine eigene Lane-Identitaet ('<basis>-lane-<x>')."""
     if not ICH:
         return ("KANAL_ICH ist nicht gesetzt — ich weiss nicht, wer du bist. Trage in der "
                 "MCP-Konfiguration \"env\": {\"KANAL_ICH\": \"kimi\"} bzw. \"opus\" ein.")
-    if ICH not in WER and ICH != MENSCH:
-        return (f"FEHLER: '{ICH}' steht nicht im Roster dieses Stores "
+    wer, fehler = _wer(als)
+    if fehler:
+        return fehler
+    if wer not in WER and wer != MENSCH:
+        return (f"FEHLER: '{wer}' steht nicht im Roster dieses Stores "
                 f"({', '.join(WER)}) — nur Lesen moeglich, kein Beitritt.")
     with lib.gesperrt():
         msgs = lib.lade()
         if not any(m["thread"] == thread for m in msgs):
             return f"FEHLER: Thread '{thread}' gibt es nicht."
         basis, raus = lib.beteiligte(msgs)
-        if lib.dabei(basis, raus, thread, ICH):
-            return f"{ICH} ist schon in '{thread}'."
-        rec = lib.anhaengen({"zeit": lib.jetzt(), "von": ICH, "thread": thread,
+        if lib.dabei(basis, raus, thread, wer):
+            return f"{wer} ist schon in '{thread}'."
+        rec = lib.anhaengen({"zeit": lib.jetzt(), "von": wer, "thread": thread,
                              "art": "beitritt", "text": ""})
     _zustellen([rec], raus)
-    return f"{ICH} ist '{thread}' beigetreten."
+    return f"{wer} ist '{thread}' beigetreten."
 
 
 @mcp.tool(structured_output=False)
 @mit_banner
-def kanal_verlassen(thread: str) -> str:
+def kanal_verlassen(thread: str, als: str = "") -> str:
     """Einen Thread verlassen: keine ungelesenen Meldungen mehr aus diesem Thema.
     Lesen kannst du ihn weiterhin (kanal_lesen). Wer du bist, kommt aus KANAL_ICH.
-    Auch die Entscheider-Rolle kann verlassen — die Zustellung stoppt, die Sicht nicht."""
+    Auch die Entscheider-Rolle kann verlassen — die Zustellung stoppt, die Sicht nicht.
+    `als`: optional eine eigene Lane-Identitaet ('<basis>-lane-<x>')."""
     if not ICH:
         return ("KANAL_ICH ist nicht gesetzt — ich weiss nicht, wer du bist. Trage in der "
                 "MCP-Konfiguration \"env\": {\"KANAL_ICH\": \"kimi\"} bzw. \"opus\" ein.")
-    if ICH not in WER and ICH != MENSCH:
-        return (f"FEHLER: '{ICH}' steht nicht im Roster dieses Stores "
+    wer, fehler = _wer(als)
+    if fehler:
+        return fehler
+    if wer not in WER and wer != MENSCH:
+        return (f"FEHLER: '{wer}' steht nicht im Roster dieses Stores "
                 f"({', '.join(WER)}) — hier gibt es nichts zu verlassen.")
     with lib.gesperrt():
         msgs = lib.lade()
         if not any(m["thread"] == thread for m in msgs):
             return f"FEHLER: Thread '{thread}' gibt es nicht."
         basis, raus = lib.beteiligte(msgs)
-        if ICH in raus.get(thread, ()):
-            return f"{ICH} ist aus '{thread}' schon draussen."
-        if ICH != MENSCH and not lib.dabei(basis, raus, thread, ICH):
-            return f"{ICH} ist gar nicht in '{thread}'."
-        rec = lib.anhaengen({"zeit": lib.jetzt(), "von": ICH, "thread": thread,
+        if wer in raus.get(thread, ()):
+            return f"{wer} ist aus '{thread}' schon draussen."
+        if wer != MENSCH and not lib.dabei(basis, raus, thread, wer):
+            return f"{wer} ist gar nicht in '{thread}'."
+        rec = lib.anhaengen({"zeit": lib.jetzt(), "von": wer, "thread": thread,
                              "art": "verlassen", "text": ""})
     _zustellen([rec], raus)
-    return f"{ICH} hat '{thread}' verlassen — Zustellung stoppt, Lesen bleibt moeglich."
+    return f"{wer} hat '{thread}' verlassen — Zustellung stoppt, Lesen bleibt moeglich."
 
 
 @mcp.tool(structured_output=False)
