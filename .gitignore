@@ -13,3 +13,4 @@ KANAL.tmp
 __pycache__/
 *.pyc
 *.bak*
+.venv/
